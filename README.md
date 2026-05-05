@@ -1,2 +1,2 @@
 # biene-releases
-Multi-Agent AI Workspace
+This is a release page for Biene.
