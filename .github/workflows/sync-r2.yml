@@ -1,0 +1,68 @@
+# Mirror published release assets to Cloudflare R2 so the /stable/*
+# update channel (dl.tinte.ai) serves them from Cloudflare instead of
+# GitHub — GitHub's download domain is unreachable from mainland China.
+#
+# Trigger: clicking "Publish release" on this repo. Drafts never fire
+# this; pre-releases (-alpha/-beta/-rc tags) are skipped so the stable
+# channel only ever advances on stable versions.
+#
+# Upload order matters: binaries + blockmaps first, *.yml last. The
+# yml files are what electron-updater polls, so they act as the atomic
+# switch — clients either see the old version or a complete new one,
+# never a half-synced state.
+#
+# Required repository secrets (Settings → Secrets → Actions):
+#   R2_ACCOUNT_ID          Cloudflare account id
+#   R2_ACCESS_KEY_ID       R2 API token key id
+#   R2_SECRET_ACCESS_KEY   R2 API token secret
+# Until these are set, the job logs a notice and exits green (no-op),
+# so publishing releases before R2 exists stays harmless.
+#
+# Design record: tinte-app docs/release-distribution.md §3.
+
+name: Sync release to R2
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  sync:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    env:
+      R2_BUCKET: tinte-dist
+      R2_PREFIX: stable
+    steps:
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download '${{ github.event.release.tag_name }}' \
+            --repo '${{ github.repository }}' --dir assets
+          ls -la assets
+
+      - name: Upload to R2 (binaries first, yml last)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+        run: |
+          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ]; then
+            echo "::notice::R2 secrets not configured — skipping sync (no-op)."
+            exit 0
+          fi
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          cd assets
+          for f in *; do
+            case "$f" in *.yml) continue;; esac
+            aws s3 cp "$f" "s3://${R2_BUCKET}/${R2_PREFIX}/$f" \
+              --endpoint-url "$ENDPOINT" --no-progress
+          done
+          for f in *.yml; do
+            [ -e "$f" ] || continue
+            aws s3 cp "$f" "s3://${R2_BUCKET}/${R2_PREFIX}/$f" \
+              --endpoint-url "$ENDPOINT" --no-progress
+          done
+          echo "Synced $(ls | wc -l) assets of '${{ github.event.release.tag_name }}' to r2://${R2_BUCKET}/${R2_PREFIX}/"
