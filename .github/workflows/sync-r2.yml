@@ -1,68 +1,241 @@
-# Mirror published release assets to Cloudflare R2 so the /stable/*
-# update channel (dl.tinte.ai) serves them from Cloudflare instead of
-# GitHub — GitHub's download domain is unreachable from mainland China.
-#
-# Trigger: clicking "Publish release" on this repo. Drafts never fire
-# this; pre-releases (-alpha/-beta/-rc tags) are skipped so the stable
-# channel only ever advances on stable versions.
-#
-# Upload order matters: binaries + blockmaps first, *.yml last. The
-# yml files are what electron-updater polls, so they act as the atomic
-# switch — clients either see the old version or a complete new one,
-# never a half-synced state.
-#
-# Required repository secrets (Settings → Secrets → Actions):
-#   R2_ACCOUNT_ID          Cloudflare account id
-#   R2_ACCESS_KEY_ID       R2 API token key id
-#   R2_SECRET_ACCESS_KEY   R2 API token secret
-# Until these are set, the job logs a notice and exits green (no-op),
-# so publishing releases before R2 exists stays harmless.
-#
-# Design record: tinte-app docs/release-distribution.md §3.
+# Canonical copy lives in tinteai/tinte-releases/.github/workflows/sync-r2.yml.
+# Publishing a reviewed GitHub Release is the only stable-channel promotion
+# action. GitHub is the control plane; dl.tinte.ai/R2 is the distribution plane.
 
-name: Sync release to R2
+name: Publish release to R2
 
 on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: tinte-r2-stable
+  cancel-in-progress: false
+
 jobs:
-  sync:
+  publish:
     if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     env:
       R2_BUCKET: tinte-dist
-      R2_PREFIX: stable
+      PUBLIC_BASE_URL: https://dl.tinte.ai
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at }}
     steps:
-      - name: Download release assets
+      - name: Require R2 configuration
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$R2_ACCOUNT_ID" || { echo "::error::Missing R2_ACCOUNT_ID"; exit 1; }
+          test -n "$R2_ACCESS_KEY_ID" || { echo "::error::Missing R2_ACCESS_KEY_ID"; exit 1; }
+          test -n "$R2_SECRET_ACCESS_KEY" || { echo "::error::Missing R2_SECRET_ACCESS_KEY"; exit 1; }
+
+      - name: Download published release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download '${{ github.event.release.tag_name }}' \
-            --repo '${{ github.repository }}' --dir assets
-          ls -la assets
+          set -euo pipefail
+          mkdir -p assets
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir assets
+          find assets -maxdepth 1 -type f -print | sort
 
-      - name: Upload to R2 (binaries first, yml last)
+      - name: Validate assets and prepare R2 metadata
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const crypto = require('crypto')
+          const fs = require('fs')
+          const path = require('path')
+
+          const tag = process.env.RELEASE_TAG
+          if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
+            throw new Error(`stable release tag must be v<major>.<minor>.<patch>: ${tag}`)
+          }
+          const version = tag.slice(1)
+          const base = `${process.env.PUBLIC_BASE_URL}/releases/${tag}`
+          const expected = [
+            `tinte-mac-${version}-arm64.dmg`,
+            `tinte-mac-${version}-arm64.zip`,
+            `tinte-mac-${version}-arm64.zip.blockmap`,
+            `tinte-windows-${version}-x64.exe`,
+            `tinte-windows-${version}-x64.exe.blockmap`,
+            'latest-mac.yml',
+            'latest.yml',
+          ]
+          const actual = fs.readdirSync('assets').sort()
+          const missing = expected.filter(name => !actual.includes(name))
+          const unexpected = actual.filter(name => !expected.includes(name))
+          if (missing.length || unexpected.length) {
+            throw new Error(`release asset mismatch; missing=[${missing}], unexpected=[${unexpected}]`)
+          }
+
+          fs.mkdirSync('prepared', { recursive: true })
+          const assetNames = new Set(actual)
+          function rewriteMetadata(name) {
+            const source = fs.readFileSync(path.join('assets', name), 'utf8')
+            const match = source.match(/^version:\s*['"]?([^'"\s]+)['"]?\s*$/m)
+            if (!match || match[1] !== version) {
+              throw new Error(`${name} version does not match ${version}`)
+            }
+            const rewritten = source.replace(
+              /^(\s*(?:-\s*)?(?:url|path):\s*)(.+?)\s*$/gm,
+              (line, prefix, rawValue) => {
+                let value = rawValue.trim()
+                if ((value.startsWith("'") && value.endsWith("'")) ||
+                    (value.startsWith('"') && value.endsWith('"'))) {
+                  value = value.slice(1, -1)
+                }
+                if (!assetNames.has(value)) {
+                  throw new Error(`${name} references unknown asset: ${value}`)
+                }
+                return `${prefix}${base}/${encodeURIComponent(value)}`
+              },
+            )
+            fs.writeFileSync(path.join('prepared', name), rewritten)
+          }
+          rewriteMetadata('latest-mac.yml')
+          rewriteMetadata('latest.yml')
+
+          function describe(file) {
+            const body = fs.readFileSync(path.join('assets', file))
+            const key = `releases/${tag}/${file}`
+            return {
+              file,
+              key,
+              url: `${process.env.PUBLIC_BASE_URL}/${key}`,
+              size: body.length,
+              sha256: crypto.createHash('sha256').update(body).digest('hex'),
+            }
+          }
+          const release = {
+            schema_version: 1,
+            version,
+            tag,
+            published_at: process.env.RELEASE_PUBLISHED_AT,
+            downloads: {
+              mac_arm64: describe(`tinte-mac-${version}-arm64.dmg`),
+              windows_x64: describe(`tinte-windows-${version}-x64.exe`),
+            },
+            updates: {
+              mac: `${process.env.PUBLIC_BASE_URL}/stable/latest-mac.yml`,
+              windows: `${process.env.PUBLIC_BASE_URL}/stable/latest.yml`,
+            },
+          }
+          fs.writeFileSync('prepared/release.json', `${JSON.stringify(release, null, 2)}\n`)
+          NODE
+
+      - name: Upload immutable version and promote stable pointers
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
         run: |
-          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ]; then
-            echo "::notice::R2 secrets not configured — skipping sync (no-op)."
-            exit 0
-          fi
+          set -euo pipefail
           ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          cd assets
-          for f in *; do
-            case "$f" in *.yml) continue;; esac
-            aws s3 cp "$f" "s3://${R2_BUCKET}/${R2_PREFIX}/$f" \
-              --endpoint-url "$ENDPOINT" --no-progress
+          VERSION_PREFIX="releases/${RELEASE_TAG}"
+
+          content_type() {
+            case "$1" in
+              *.yml) echo 'application/yaml; charset=utf-8' ;;
+              *.json) echo 'application/json; charset=utf-8' ;;
+              *.dmg) echo 'application/x-apple-diskimage' ;;
+              *.zip) echo 'application/zip' ;;
+              *.exe) echo 'application/vnd.microsoft.portable-executable' ;;
+              *) echo 'application/octet-stream' ;;
+            esac
+          }
+
+          upload_immutable() {
+            local file="$1"
+            local key="$2"
+            local sha size head head_status remote_sha remote_size
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
+            size=$(stat -c '%s' "$file")
+            set +e
+            head=$(aws s3api head-object \
+              --bucket "$R2_BUCKET" --key "$key" \
+              --endpoint-url "$ENDPOINT" --output json 2>head-object.err)
+            head_status=$?
+            set -e
+            if [ "$head_status" -eq 0 ]; then
+              remote_sha=$(node -e "const v=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(v.Metadata?.sha256 || '')" <<<"$head")
+              remote_size=$(node -e "const v=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(String(v.ContentLength ?? ''))" <<<"$head")
+              if [ "$remote_sha" = "$sha" ] && [ "$remote_size" = "$size" ]; then
+                echo "unchanged r2://${R2_BUCKET}/${key}"
+                return
+              fi
+              echo "::error::Immutable object already exists with different content: $key"
+              exit 1
+            fi
+            if ! grep -Eq '\(404\)|Not Found|NoSuchKey' head-object.err; then
+              cat head-object.err >&2
+              echo "::error::Could not inspect immutable object: $key"
+              exit "$head_status"
+            fi
+
+            args=(
+              --endpoint-url "$ENDPOINT"
+              --no-progress
+              --cache-control 'public, max-age=31536000, immutable'
+              --content-type "$(content_type "$file")"
+              --metadata "sha256=$sha"
+            )
+            case "$file" in
+              *.dmg|*.exe) args+=(--content-disposition "attachment; filename=$(basename "$file")") ;;
+            esac
+            aws s3 cp "$file" "s3://${R2_BUCKET}/${key}" "${args[@]}"
+          }
+
+          put_pointer() {
+            local file="$1"
+            local key="$2"
+            aws s3 cp "$file" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "$ENDPOINT" \
+              --no-progress \
+              --cache-control 'no-store, max-age=0, must-revalidate' \
+              --content-type "$(content_type "$file")"
+          }
+
+          for file in assets/*; do
+            case "$file" in *.yml) continue ;; esac
+            upload_immutable "$file" "${VERSION_PREFIX}/$(basename "$file")"
           done
-          for f in *.yml; do
-            [ -e "$f" ] || continue
-            aws s3 cp "$f" "s3://${R2_BUCKET}/${R2_PREFIX}/$f" \
-              --endpoint-url "$ENDPOINT" --no-progress
+          upload_immutable prepared/latest-mac.yml "${VERSION_PREFIX}/latest-mac.yml"
+          upload_immutable prepared/latest.yml "${VERSION_PREFIX}/latest.yml"
+          upload_immutable prepared/release.json "${VERSION_PREFIX}/release.json"
+
+          # Both updater pointers move only after every immutable object exists.
+          # release.json is last: it is the website's public go-live pointer.
+          put_pointer prepared/latest-mac.yml stable/latest-mac.yml
+          put_pointer prepared/latest.yml stable/latest.yml
+          put_pointer prepared/release.json stable/release.json
+
+      - name: Verify the public custom-domain channel
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 5 --retry-all-errors \
+            -H 'Cache-Control: no-cache' \
+            "$PUBLIC_BASE_URL/stable/release.json" > public-release.json
+          node <<'NODE'
+          const fs = require('fs')
+          const release = JSON.parse(fs.readFileSync('public-release.json', 'utf8'))
+          if (release.tag !== process.env.RELEASE_TAG) {
+            throw new Error(`public release is ${release.tag}, expected ${process.env.RELEASE_TAG}`)
+          }
+          for (const asset of Object.values(release.downloads)) console.log(asset.url)
+          NODE
+          for metadata in latest-mac.yml latest.yml; do
+            curl --fail --silent --show-error --retry 5 --retry-all-errors \
+              -H 'Cache-Control: no-cache' \
+              "$PUBLIC_BASE_URL/stable/$metadata" | grep -F "version: ${RELEASE_TAG#v}"
           done
-          echo "Synced $(ls | wc -l) assets of '${{ github.event.release.tag_name }}' to r2://${R2_BUCKET}/${R2_PREFIX}/"
+          echo "${RELEASE_TAG} is live at ${PUBLIC_BASE_URL}"
